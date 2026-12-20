@@ -100,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--max-steps", type=int, default=200)
+    ap.add_argument("--stop-step", type=int, default=0, help="0 = use max-steps")
     ap.add_argument("--eval-interval", type=int, default=50)
     ap.add_argument("--eval-iters", type=int, default=20)
     ap.add_argument("--lr", type=float, default=3e-4)
@@ -111,6 +112,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dtype", default="float16")
     ap.add_argument("--save-interval", type=int, default=500)
     ap.add_argument("--resume", default="", help="Path to checkpoint (.pt) to resume from")
+    ap.add_argument("--lr-schedule", choices=["cosine", "restart"], default="cosine")
+    ap.add_argument("--min-lr", type=float, default=0.0)
+    ap.add_argument("--restart-warmup-steps", type=int, default=400)
+    ap.add_argument("--restart-peak-lr", type=float, default=1.5e-4)
+    ap.add_argument("--restart-from-step", type=int, default=-1, help="-1 = resume start step")
     # model config (defaults = 42M smoke)
     ap.add_argument("--vocab-size", type=int, default=32768)
     ap.add_argument("--d-model", type=int, default=512)
@@ -186,15 +192,29 @@ def main(argv: list[str] | None = None) -> int:
                         pass
         print(json.dumps({"resumed_from": args.resume, "start_step": start_step, "tokens_seen": tokens_seen, "best_val": best_val}, ensure_ascii=False), flush=True)
 
+    restart_from = (start_step - 1) if args.restart_from_step < 0 else args.restart_from_step
+
     def lr_for(step: int) -> float:
+        if args.lr_schedule == "restart":
+            # warm restart: linear warmup then cosine decay to min_lr at max_steps
+            if step < restart_from:
+                return args.min_lr
+            local = step - restart_from
+            if local < args.restart_warmup_steps:
+                return args.restart_peak_lr * (local + 1) / max(1, args.restart_warmup_steps)
+            progress = (local - args.restart_warmup_steps) / max(1, (args.max_steps - restart_from) - args.restart_warmup_steps)
+            progress = min(max(progress, 0.0), 1.0)
+            return args.min_lr + (args.restart_peak_lr - args.min_lr) * 0.5 * (1.0 + math.cos(math.pi * progress))
+        # default cosine
         if step < args.warmup_steps:
             return args.lr * (step + 1) / max(1, args.warmup_steps)
         progress = (step - args.warmup_steps) / max(1, args.max_steps - args.warmup_steps)
         progress = min(max(progress, 0.0), 1.0)
-        return args.lr * 0.5 * (1.0 + math.cos(math.pi * progress))
+        return args.min_lr + (args.lr - args.min_lr) * 0.5 * (1.0 + math.cos(math.pi * progress))
 
     t0 = time.time()
-    for step in range(start_step, args.max_steps + 1):
+    stop_step = args.stop_step if args.stop_step > 0 else args.max_steps
+    for step in range(start_step, stop_step + 1):
         lr = lr_for(step - 1)
         for pg in opt.param_groups:
             pg["lr"] = lr
@@ -226,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
             "tokens_seen": tokens_seen,
             "ms_step": dt * 1000,
         }
-        if step % args.eval_interval == 0 or step == 1 or step == args.max_steps:
+        if step % args.eval_interval == 0 or step == 1 or step == stop_step:
             val_loss = estimate_loss(model, val_data, args.batch_size, args.seq_len, device, args.eval_iters)
             row["val_loss"] = val_loss
             if val_loss < best_val:
@@ -236,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(json.dumps(row, ensure_ascii=False), flush=True)
 
-        if step % args.save_interval == 0 or step == args.max_steps:
+        if step % args.save_interval == 0 or step == stop_step:
             save_ckpt(out_dir / f"step_{step}.pt", model=model, opt=opt, scaler=scaler, cfg=cfg, step=step, tokens_seen=tokens_seen, best_val=best_val, args=args, log_path=log_path)
             save_ckpt(out_dir / "last.pt", model=model, opt=opt, scaler=scaler, cfg=cfg, step=step, tokens_seen=tokens_seen, best_val=best_val, args=args, log_path=log_path)
         log.append(row)
@@ -258,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
         "avg_tokens_per_sec_this_run": (tokens_seen - (int(log[0]["tokens_seen"]) - (args.batch_size * args.seq_len * args.grad_accum)) if log else 0) / max(elapsed, 1e-9),
         "best_val_loss": best_val,
         "final_train_loss": log[-1]["train_loss"] if log else None,
-        "steps_completed": args.max_steps,
+        "steps_completed": stop_step, "max_steps_schedule": args.max_steps,
         "resumed_from": args.resume or None,
         "batch_size": args.batch_size,
         "grad_accum": args.grad_accum,
