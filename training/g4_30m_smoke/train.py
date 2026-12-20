@@ -70,6 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--dtype", default="float16")
+    ap.add_argument("--save-interval", type=int, default=500)
     args = ap.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -150,10 +151,14 @@ def main(argv: list[str] | None = None) -> int:
                 model, val_data, args.batch_size, args.seq_len, device, args.eval_iters
             )
             row["val_loss"] = val_loss
-            best_val = min(best_val, val_loss)
+            if val_loss < best_val:
+                best_val = val_loss
+                torch.save({"model": model.state_dict(), "config": cfg.__dict__, "step": step, "val_loss": val_loss}, out_dir / "best.pt")
             print(json.dumps(row, ensure_ascii=False), flush=True)
         else:
             print(json.dumps(row, ensure_ascii=False), flush=True)
+        if step % args.save_interval == 0 or step == args.max_steps:
+            torch.save({"model": model.state_dict(), "config": cfg.__dict__, "step": step, "tokens_seen": tokens_seen}, out_dir / f"step_{step}.pt")
         log.append(row)
 
     elapsed = time.time() - t0
