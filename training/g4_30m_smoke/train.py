@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
+import shutil
 import time
 from pathlib import Path
 
@@ -48,7 +50,44 @@ def estimate_loss(
     return sum(losses) / len(losses)
 
 
-def save_ckpt(path: Path, *, model, opt, scaler, cfg, step, tokens_seen, best_val, args, log_path: Path) -> None:
+def _estimate_ckpt_bytes(obj) -> int:
+    if isinstance(obj, torch.Tensor):
+        return obj.numel() * obj.element_size()
+    if isinstance(obj, np.ndarray):
+        return obj.nbytes
+    if isinstance(obj, dict):
+        return sum(_estimate_ckpt_bytes(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return sum(_estimate_ckpt_bytes(v) for v in obj)
+    return 0
+
+
+def _prune_step_checkpoints(out_dir: Path, keep: int) -> None:
+    files: list[tuple[int, Path]] = []
+    for p in out_dir.glob("step_*.pt"):
+        parts = p.stem.split("_")
+        if len(parts) == 2 and parts[1].isdigit():
+            files.append((int(parts[1]), p))
+    files.sort()
+    for _, old in files[:-keep] if keep > 0 else files:
+        old.unlink()
+        print(json.dumps({"pruned_checkpoint": str(old)}, ensure_ascii=False), flush=True)
+
+
+def save_ckpt(
+    path: Path,
+    *,
+    model,
+    opt,
+    scaler,
+    cfg,
+    step,
+    tokens_seen,
+    best_val,
+    args,
+    log_path: Path,
+    min_free_bytes: int = 0,
+) -> None:
     ckpt = {
         "model": model.state_dict(),
         "optimizer": opt.state_dict(),
@@ -64,7 +103,27 @@ def save_ckpt(path: Path, *, model, opt, scaler, cfg, step, tokens_seen, best_va
         "rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
         "log_path": str(log_path),
     }
-    torch.save(ckpt, path)
+    estimated = _estimate_ckpt_bytes(ckpt)
+    if min_free_bytes > 0:
+        free = shutil.disk_usage(path.parent).free
+        if free < estimated + min_free_bytes:
+            raise RuntimeError(
+                f"insufficient free space for {path.name}: free={free / 2**30:.2f}GB "
+                f"need={(estimated + min_free_bytes) / 2**30:.2f}GB"
+            )
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "wb") as f:
+            torch.save(ckpt, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def load_ckpt(path: Path, *, model, opt, scaler, device: torch.device):
@@ -111,6 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--dtype", default="float16")
     ap.add_argument("--save-interval", type=int, default=500)
+    ap.add_argument("--min-free-gb", type=float, default=1.0, help="Refuse checkpoint saves with less than size + this headroom free")
+    ap.add_argument("--max-step-checkpoints", type=int, default=0, help="Keep only N newest step_*.pt files (0 = keep all)")
     ap.add_argument("--resume", default="", help="Path to checkpoint (.pt) to resume from")
     ap.add_argument("--lr-schedule", choices=["cosine", "restart"], default="cosine")
     ap.add_argument("--min-lr", type=float, default=0.0)
@@ -173,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
 
     start_step = 1
     tokens_seen = 0
+    start_tokens = 0
     best_val = float("inf")
     log: list[dict] = []
 
@@ -180,18 +242,26 @@ def main(argv: list[str] | None = None) -> int:
         ckpt = load_ckpt(Path(args.resume), model=model, opt=opt, scaler=scaler, device=device)
         start_step = int(ckpt.get("step", 0)) + 1
         tokens_seen = int(ckpt.get("tokens_seen", 0))
+        start_tokens = tokens_seen
         best_val = float(ckpt.get("best_val", ckpt.get("val_loss", float("inf"))))
-        # restore log if present
+        # restore log rows up to the resumed checkpoint and drop rows from any aborted run
         existing = out_dir / "train_log.jsonl"
         if existing.exists():
+            kept_lines: list[str] = []
             for line in existing.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    try:
-                        log.append(json.loads(line))
-                    except Exception:
-                        pass
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if int(row.get("step", 0)) < start_step:
+                    kept_lines.append(line)
+                    log.append(row)
+            existing.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
         print(json.dumps({"resumed_from": args.resume, "start_step": start_step, "tokens_seen": tokens_seen, "best_val": best_val}, ensure_ascii=False), flush=True)
 
+    min_free_bytes = int(args.min_free_gb * 2**30)
     restart_from = (start_step - 1) if args.restart_from_step < 0 else args.restart_from_step
 
     def lr_for(step: int) -> float:
@@ -251,14 +321,16 @@ def main(argv: list[str] | None = None) -> int:
             row["val_loss"] = val_loss
             if val_loss < best_val:
                 best_val = val_loss
-                save_ckpt(out_dir / "best.pt", model=model, opt=opt, scaler=scaler, cfg=cfg, step=step, tokens_seen=tokens_seen, best_val=best_val, args=args, log_path=log_path)
+                save_ckpt(out_dir / "best.pt", model=model, opt=opt, scaler=scaler, cfg=cfg, step=step, tokens_seen=tokens_seen, best_val=best_val, args=args, log_path=log_path, min_free_bytes=min_free_bytes)
             print(json.dumps(row, ensure_ascii=False), flush=True)
         else:
             print(json.dumps(row, ensure_ascii=False), flush=True)
 
         if step % args.save_interval == 0 or step == stop_step:
-            save_ckpt(out_dir / f"step_{step}.pt", model=model, opt=opt, scaler=scaler, cfg=cfg, step=step, tokens_seen=tokens_seen, best_val=best_val, args=args, log_path=log_path)
-            save_ckpt(out_dir / "last.pt", model=model, opt=opt, scaler=scaler, cfg=cfg, step=step, tokens_seen=tokens_seen, best_val=best_val, args=args, log_path=log_path)
+            save_ckpt(out_dir / f"step_{step}.pt", model=model, opt=opt, scaler=scaler, cfg=cfg, step=step, tokens_seen=tokens_seen, best_val=best_val, args=args, log_path=log_path, min_free_bytes=min_free_bytes)
+            save_ckpt(out_dir / "last.pt", model=model, opt=opt, scaler=scaler, cfg=cfg, step=step, tokens_seen=tokens_seen, best_val=best_val, args=args, log_path=log_path, min_free_bytes=min_free_bytes)
+            if args.max_step_checkpoints > 0:
+                _prune_step_checkpoints(out_dir, args.max_step_checkpoints)
         log.append(row)
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -275,17 +347,19 @@ def main(argv: list[str] | None = None) -> int:
         "val_tokens_total": len(val_data),
         "tokens_seen": tokens_seen,
         "elapsed_sec": elapsed,
-        "avg_tokens_per_sec_this_run": (tokens_seen - (int(log[0]["tokens_seen"]) - (args.batch_size * args.seq_len * args.grad_accum)) if log else 0) / max(elapsed, 1e-9),
+        "tokens_this_run": tokens_seen - start_tokens,
+        "avg_tokens_per_sec_this_run": (tokens_seen - start_tokens) / max(elapsed, 1e-9),
         "best_val_loss": best_val,
         "final_train_loss": log[-1]["train_loss"] if log else None,
-        "steps_completed": stop_step, "max_steps_schedule": args.max_steps,
+        "steps_completed": stop_step,
+        "max_steps_schedule": args.max_steps,
+        "lr_schedule": args.lr_schedule,
         "resumed_from": args.resume or None,
         "batch_size": args.batch_size,
         "grad_accum": args.grad_accum,
         "seq_len": args.seq_len,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    save_ckpt(out_dir / "last.pt", model=model, opt=opt, scaler=scaler, cfg=cfg, step=args.max_steps, tokens_seen=tokens_seen, best_val=best_val, args=args, log_path=log_path)
     print(json.dumps({"summary": summary}, ensure_ascii=False), flush=True)
     return 0
 
